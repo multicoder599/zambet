@@ -96,7 +96,7 @@ const getCryptoAddresses = () => ({
 
 const getTimezoneFromCountry = (countryCode, phone = '') => {
     const map = {
-        KE: 'Africa/Nairobi', UG: 'Africa/Kampala', TZ: 'Africa/Dar_es_Salaam',
+        KE: 'Africa/Nairobi', ZM: 'Africa/Lusaka', UG: 'Africa/Kampala', TZ: 'Africa/Dar_es_Salaam',
         NG: 'Africa/Lagos', ZA: 'Africa/Johannesburg', GH: 'Africa/Accra',
         GB: 'Europe/London', US: 'America/New_York', CA: 'America/Toronto',
         AU: 'Australia/Sydney', IN: 'Asia/Kolkata', DE: 'Europe/Berlin',
@@ -104,6 +104,7 @@ const getTimezoneFromCountry = (countryCode, phone = '') => {
         BR: 'America/Sao_Paulo', MX: 'America/Mexico_City', AE: 'Asia/Dubai'
     };
     const p = String(phone).replace(/\D/g, '');
+    if (p.startsWith('260')) return 'Africa/Lusaka';
     if (p.startsWith('254')) return 'Africa/Nairobi';
     if (p.startsWith('255')) return 'Africa/Dar_es_Salaam';
     if (p.startsWith('256')) return 'Africa/Kampala';
@@ -131,6 +132,20 @@ const normalizePhone = (phone) => {
 
     const hasPlus = normalized.startsWith('+');
     let digitsOnly = normalized.replace(/\D/g, '');
+
+    // Zambian number normalization
+    if (digitsOnly.startsWith('260')) {
+        if (digitsOnly.charAt(3) === '0') {
+            digitsOnly = '260' + digitsOnly.slice(4);
+        }
+        return '+' + digitsOnly;
+    }
+    if (digitsOnly.startsWith('09') && digitsOnly.length === 10) {
+        return '+260' + digitsOnly.slice(1);
+    }
+    if (/^[79]/.test(digitsOnly) && digitsOnly.length === 9) {
+        return '+260' + digitsOnly;
+    }
 
     // Kenyan number normalization
     if (digitsOnly.startsWith('254')) {
@@ -161,6 +176,15 @@ const isValidKenyanPhone = (phone) => {
     const prefix = digits.charAt(3);
     return prefix === '7' || prefix === '1';
 };
+const isValidZambianPhone = (phone) => {
+    if (!phone || typeof phone !== 'string') return false;
+    const digits = phone.replace(/\D/g, '');
+    if (!digits.startsWith('260')) return false;
+    if (digits.length !== 12) return false;
+    const prefix = digits.charAt(3);
+    return prefix === '7' || prefix === '9';
+};
+
 
 // ==========================================
 // SCHEMAS
@@ -173,10 +197,10 @@ const UserSchema = new mongoose.Schema({
     password: { type: String, required: true },
     name: { type: String, default: 'Player' },
     balance: { type: Number, default: 0.00 },
-    currency: { type: String, default: 'KES' },
+    currency: { type: String, default: 'ZMW' },
     oddsFormat: { type: String, default: 'decimal' },
     countryCode: { type: String, default: 'KE' },
-    timezone: { type: String, default: 'Africa/Nairobi' },
+    timezone: { type: String, default: 'Africa/Lusaka' },
     createdAt: { type: Date, default: Date.now }
 });
 const User = mongoose.model('User', UserSchema);
@@ -222,7 +246,7 @@ const BetSchema = new mongoose.Schema({
     potentialReturn: { type: Number, required: true },
     status: { type: String, default: 'Open', enum: ['Open', 'Partial', 'Won', 'Lost', 'Cancelled'] },
     currency: String,
-    userTimezone: { type: String, default: 'Africa/Nairobi' },
+    userTimezone: { type: String, default: 'Africa/Lusaka' },
     bookingCode: { type: String, sparse: true },
     legs: [{
         matchId: String, match: String, pick: String, selection: String,
@@ -243,7 +267,7 @@ const BookingSlip = mongoose.model('BookingSlip', BookingSlipSchema);
 const TransactionSchema = new mongoose.Schema({
     userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User' }, userPhone: String, refId: String,
     type: { type: String, required: true }, method: String, amount: { type: Number, required: true },
-    currency: { type: String, default: 'KES' }, status: { type: String, default: 'Pending' },
+    currency: { type: String, default: 'ZMW' }, status: { type: String, default: 'Pending' },
     proofUrl: String, date: { type: Date, default: Date.now }
 });
 const Transaction = mongoose.model('Transaction', TransactionSchema);
@@ -295,10 +319,16 @@ app.post('/api/deposit', async (req, res) => {
         if (!user) return res.status(404).json({ success: false, message: 'No account found with this phone number.' });
 
         let formattedPhone = normalizedPhone.replace(/\D/g, '');
+        if ((method || 'M-Pesa') === 'M-Pesa' && !formattedPhone.startsWith('254')) {
+            return res.status(400).json({
+                success: false,
+                message: 'Mobile money deposits are currently available for Kenyan numbers only. Zambian users: please deposit using Bitcoin, USDT, USDC, Solana or Litecoin.'
+            });
+        }
         if (formattedPhone.length !== 12) {
             return res.status(400).json({
                 success: false,
-                message: 'Invalid phone number format. Use 07XXXXXXXX, 7XXXXXXXX, or +254XXXXXXXXX.'
+                message: 'Invalid phone number format. Use international format, e.g. +260971234567.'
             });
         }
 
@@ -435,7 +465,13 @@ app.post('/api/auth/register', rateLimit({ windowMs: 60 * 60 * 1000, max: 15 }),
             return res.status(400).json({ error: "Invalid phone number." });
         }
 
+        const isZambian = normalizedPhone.startsWith('+260');
         const isKenyan = normalizedPhone.startsWith('+254');
+        if (isZambian && !isValidZambianPhone(normalizedPhone)) {
+            return res.status(400).json({
+                error: "Invalid Zambian phone number. After +260, number must start with 7 or 9 (e.g. +260971234567)."
+            });
+        }
         if (isKenyan && !isValidKenyanPhone(normalizedPhone)) {
             return res.status(400).json({
                 error: "Invalid Kenyan phone number. After +254, number must start with 7 or 1 (e.g. +254712345678 or +254112345678)."
@@ -477,8 +513,8 @@ app.post('/api/auth/register', rateLimit({ windowMs: 60 * 60 * 1000, max: 15 }),
             }
         }
 
-        const currency = isKenyan ? 'KES' : 'USD';
-        const countryCode = isKenyan ? 'KE' : 'US';
+        const currency = isZambian ? 'ZMW' : (isKenyan ? 'KES' : 'USD');
+        const countryCode = isZambian ? 'ZM' : (isKenyan ? 'KE' : 'US');
         const timezone = getTimezoneFromCountry(countryCode, normalizedPhone);
 
         const newUser = new User({
