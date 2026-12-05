@@ -311,7 +311,7 @@ app.post('/api/deposit', async (req, res) => {
         const amount = parseFloat(req.body.amount);
 
         if (!userPhone) return res.status(400).json({ success: false, message: 'Phone number is required.' });
-        if (isNaN(amount) || amount < 10) return res.status(400).json({ success: false, message: 'Minimum deposit is 10 ZMW.' });
+        if (isNaN(amount) || amount < 300) return res.status(400).json({ success: false, message: 'Minimum deposit is 300 ZMW.' });
 
         const normalizedPhone = normalizePhone(userPhone);
         if (!normalizedPhone) return res.status(400).json({ success: false, message: 'Invalid phone number format.' });
