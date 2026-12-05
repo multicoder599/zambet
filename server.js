@@ -311,7 +311,7 @@ app.post('/api/deposit', async (req, res) => {
         const amount = parseFloat(req.body.amount);
 
         if (!userPhone) return res.status(400).json({ success: false, message: 'Phone number is required.' });
-        if (isNaN(amount) || amount < 10) return res.status(400).json({ success: false, message: 'Minimum deposit is KES 10.' });
+        if (isNaN(amount) || amount < 10) return res.status(400).json({ success: false, message: 'Minimum deposit is 10 ZMW.' });
 
         const normalizedPhone = normalizePhone(userPhone);
         if (!normalizedPhone) return res.status(400).json({ success: false, message: 'Invalid phone number format.' });
@@ -319,61 +319,69 @@ app.post('/api/deposit', async (req, res) => {
         const user = await User.findOne({ phone: normalizedPhone });
         if (!user) return res.status(404).json({ success: false, message: 'No account found with this phone number.' });
 
+        // Mobile money via Lipila (Zambia: MTN / Airtel / Zamtel)
         let formattedPhone = normalizedPhone.replace(/\D/g, '');
-        if ((method || 'M-Pesa') === 'M-Pesa' && !formattedPhone.startsWith('254')) {
+        if (formattedPhone.startsWith('0')) formattedPhone = '260' + formattedPhone.slice(1);
+        if (!formattedPhone.startsWith('260') || formattedPhone.length !== 12) {
             return res.status(400).json({
                 success: false,
-                message: 'Mobile money deposits are currently available for Kenyan numbers only. Zambian users: please deposit using Bitcoin, USDT, USDC, Solana or Litecoin.'
+                message: 'Invalid phone number. Use international format, e.g. +260971234567.'
             });
         }
-        if (formattedPhone.length !== 12) {
-            return res.status(400).json({
-                success: false,
-                message: 'Invalid phone number format. Use international format, e.g. +260971234567.'
-            });
+
+        const lipilaKey = process.env.LIPILA_API_KEY;
+        if (!lipilaKey) {
+            return res.status(503).json({ success: false, message: 'Mobile money deposits are not configured yet. Please try again later.' });
         }
 
         const reference = 'DEP' + Date.now();
 
         const payload = {
-            api_key:      process.env.MEGAPAY_API_KEY  || 'MGPYoaU30jN8',
-            email:        process.env.MEGAPAY_EMAIL    || 'streetmaster878@gmail.com',
-            amount:       amount,
-            msisdn:       formattedPhone,
-            callback_url: `${process.env.APP_URL || 'https://api.zambet.site'}/api/megapay/webhook`,
-            description:  'Zambet Deposit',
-            reference:    reference
+            referenceId:    reference,
+            amount:         amount,
+            narration:      'Zambet Deposit',
+            accountNumber:  formattedPhone,
+            currency:       user.currency || 'ZMW',
+            referenceData:  'Zambet Deposit'
         };
 
-        let mpData = null;
+        let lpData = null;
         try {
-            const mpRes = await axios.post(
-                'https://megapay.co.ke/backend/v1/initiatestk',
+            const lpRes = await axios.post(
+                (process.env.LIPILA_BASE_URL || 'https://api.lipila.dev/api/v1') + '/collections/mobile-money',
                 payload,
-                { headers: { 'Content-Type': 'application/json' }, timeout: 15000 }
+                {
+                    headers: {
+                        'accept': 'application/json',
+                        'Content-Type': 'application/json',
+                        'x-api-key': lipilaKey,
+                        'callbackUrl': `${process.env.APP_URL || 'https://api.zambet.site'}/api/lipila/webhook`
+                    },
+                    timeout: 20000
+                }
             );
 
-            mpData = mpRes.data;
-            console.log('MegaPay response:', JSON.stringify(mpData));
+            lpData = lpRes.data;
+            console.log('Lipila collection response:', JSON.stringify(lpData));
 
-            if (mpData && (mpData.status === false || mpData.success === false || mpData.ResponseCode === '1')) {
+            if (lpData && lpData.status === 'Failed') {
                 return res.status(400).json({
                     success: false,
-                    message: mpData.errorMessage || mpData.message || 'MegaPay rejected the request.',
-                    debug: process.env.NODE_ENV !== 'production' ? mpData : undefined
+                    message: lpData.message || 'Lipila rejected the request.',
+                    debug: process.env.NODE_ENV !== 'production' ? lpData : undefined
                 });
             }
 
-        } catch (mpErr) {
-            console.error('MegaPay STK error:', {
-                status:  mpErr.response?.status,
-                data:    mpErr.response?.data,
-                message: mpErr.message
+        } catch (lpErr) {
+            console.error('Lipila collection error:', {
+                status:  lpErr.response?.status,
+                data:    lpErr.response?.data,
+                message: lpErr.message
             });
             return res.status(502).json({
                 success: false,
-                message: 'Payment gateway failed to send STK push.',
-                debug: process.env.NODE_ENV !== 'production' ? (mpErr.response?.data || mpErr.message) : undefined
+                message: 'Payment gateway failed to send the prompt.',
+                debug: process.env.NODE_ENV !== 'production' ? (lpErr.response?.data || lpErr.message) : undefined
             });
         }
 
@@ -382,16 +390,15 @@ app.post('/api/deposit', async (req, res) => {
             userId:    user._id,
             userPhone: user.phone,
             type:      'Deposit',
-            method:    method || 'M-Pesa',
+            method:    'Mobile Money',
             amount:    amount,
-            currency:  user.currency || 'KES',
+            currency:  user.currency || 'ZMW',
             status:    'Pending'
         });
 
-        const gatewayMsg = (mpData && (mpData.message || mpData.status_desc || mpData.description)) || '';
         res.status(200).json({
             success:    true,
-            message:    'STK Push sent! Check your phone and enter your M-Pesa PIN.' + (gatewayMsg ? ' (' + gatewayMsg + ')' : ''),
+            message:    'Payment prompt sent! Check your phone and enter your PIN.',
             newBalance: user.balance,
             refId:      reference
         });
@@ -402,31 +409,34 @@ app.post('/api/deposit', async (req, res) => {
     }
 });
 
-app.post('/api/megapay/webhook', async (req, res) => {
+app.post('/api/lipila/webhook', async (req, res) => {
     res.status(200).send("OK");
     const data = req.body;
     try {
-        if ((data.ResponseCode !== undefined ? data.ResponseCode : data.ResultCode) != 0) return;
-        const amount = parseFloat(data.TransactionAmount || data.amount || data.Amount);
-        const receipt = data.TransactionReceipt || data.MpesaReceiptNumber;
-        const last9 = (data.Msisdn || data.phone || data.PhoneNumber || "").toString().replace(/\D/g, '').slice(-9);
-        if (last9.length < 9) return;
+        if (!data || data.type !== 'Collection') return;
+        if (data.status !== 'Successful') return;
+        const amount = parseFloat(data.amount);
+        const phone = (data.accountNumber || '').toString().replace(/\D/g, '');
+        const lipilaId = (data.identifier || data.externalId || data.referenceId || '').toString();
+        if (phone.length < 9 || !lipilaId || !(amount > 0)) return;
 
+        // Dedupe: skip if this Lipila transaction was already credited
+        if (await Transaction.findOne({ refId: lipilaId, type: 'Deposit', status: 'Success' })) return;
+
+        const last9 = phone.slice(-9);
         const user = await User.findOne({ phone: { $regex: new RegExp(last9 + '$') } });
-        if (!user || await Transaction.findOne({ refId: receipt })) return;
+        if (!user) return;
 
-        let bonusAmount = 0;
-        if (user.currency === 'KES' && amount >= 500) {
-            bonusAmount = amount; // 100% bonus
-        }
-        user.balance += amount + bonusAmount; await user.save();
-        await Transaction.create({ refId: receipt, userId: user._id, userPhone: user.phone, type: "Deposit", method: "M-Pesa", amount: amount, status: "Success" });
-        await new Notification({ userId: user._id, title: "Deposit Successful", message: `Your deposit of KES ${amount} has been credited. Receipt: ${receipt}${bonusAmount ? '. Bonus: KES ' + bonusAmount : ''}` }).save();
+        user.balance += amount; await user.save();
+        await Transaction.create({ refId: lipilaId, userId: user._id, userPhone: user.phone, type: 'Deposit', method: 'Mobile Money', amount: amount, status: 'Success' });
+        await new Notification({ userId: user._id, title: 'Deposit Successful', message: `Your deposit of ${user.currency || 'ZMW'} ${amount} has been credited.` }).save();
         sendTelegramMessage(`💵 <b>SUCCESSFUL DEPOSIT</b>
 📱 User: ${user.phone}
-💰 Amount: KES ${amount}${bonusAmount ? '\n🎁 Bonus: KES ' + bonusAmount : ''}
-🧾 Ref: ${receipt}`, 'deposit');
-    } catch (err) {}
+💰 Amount: ${user.currency || 'ZMW'} ${amount}
+🧾 Ref: ${lipilaId}`, 'deposit');
+    } catch (err) {
+        console.error('Lipila webhook error:', err.message);
+    }
 });
 
 // ==========================================
