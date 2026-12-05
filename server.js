@@ -6,6 +6,7 @@ const cors = require('cors');
 const bcrypt = require('bcrypt');
 const axios = require('axios');
 const jwt = require('jsonwebtoken');
+const crypto = require('crypto');
 const helmet = require('helmet');
 const rateLimit = require('express-rate-limit');
 const mongoSanitize = require('express-mongo-sanitize');
@@ -16,7 +17,13 @@ app.set('trust proxy', 1);
 
 // 🚨 1. CORS MUST BE FIRST 🚨
 app.use(cors({
-    origin: ['https://zambet.site', 'https://www.zambet.site'],
+    origin: [
+        'https://zambet.site', 'http://zambet.site', 'https://www.zambet.site',
+        'https://zambetsiteadmin.vercel.app',
+        // Local development (frontend on 8080/5500, API on 5113)
+        'http://localhost:8080', 'http://127.0.0.1:8080',
+        'http://localhost:5500', 'http://127.0.0.1:5500'
+    ],
     methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
     credentials: true,
     allowedHeaders: ['Content-Type', 'Authorization']
@@ -36,15 +43,8 @@ app.use((req, res, next) => {
 
 app.use(mongoSanitize());
 
-app.use(cors({
-    origin: ['https://zambet.site', 'http://zambet.site', 'https://www.zambet.site', 'https://zambetsiteadmin.vercel.app'],
-    methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-    credentials: true,
-    allowedHeaders: ['Content-Type', 'Authorization']
-}));
-
 const apiLimiter = rateLimit({
-    windowMs: 15 * 60 * 1000, max: 200,
+    windowMs: 15 * 60 * 1000, max: 30000,
     message: { error: "Too many requests from this IP, please try again later." }
 });
 app.use('/api/', apiLimiter);
@@ -58,6 +58,7 @@ mongoose.connect(MONGO_URI)
           await mongoose.connection.collection('bets').dropIndex('bookingCode_1');
           console.log('✅ Cleared legacy strict booking code index.');
       } catch (e) {}
+      startAviatorEngine();
   })
   .catch(err => console.error('❌ MongoDB Connection Error:', err));
 
@@ -661,6 +662,13 @@ app.post('/api/wallet/withdraw', async (req, res) => {
     } catch (err) { res.status(500).send(); }
 });
 
+// Legacy Aviator activation step (kept compatible with the embedded game UI)
+app.post('/api/activate', (req, res) => {
+    const code = String((req.body && req.body.code) || '').trim();
+    if (!code) return res.status(400).json({ success: false, error: 'Enter the activation code.' });
+    res.json({ success: true, message: 'Activated' });
+});
+
 app.get('/api/wallet/transactions/:userId', async (req, res) => { try { res.status(200).json(await Transaction.find({ userId: req.params.userId }).sort({ date: -1 })); } catch (err) { res.status(500).send(); } });
 
 // ==========================================
@@ -1048,6 +1056,548 @@ app.put('/api/admin/matches/:id/result', verifyAdminToken, async (req, res) => {
         const updatedMatch = await Match.findByIdAndUpdate(req.params.id, updateData, { returnDocument: 'after' });
         res.status(200).json({ message: "Result updated. Timeline locked.", match: updatedMatch });
     } catch (err) { res.status(500).send(); }
+});
+
+// ==========================================
+// AVIATOR GAME ENGINE (SERVER AUTHORITATIVE)
+// ==========================================
+
+const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+
+const AviatorSettingsSchema = new mongoose.Schema({
+    key: { type: String, default: 'global', unique: true },
+    minBet: { type: Number, default: 10 },
+    maxBet: { type: Number, default: 10000 },
+    waitSeconds: { type: Number, default: 5 },
+    cooldownSeconds: { type: Number, default: 3 },
+    nextCrashPoint: { type: Number, default: null },
+    maxMultiplier: { type: Number, default: 500 }
+}, { timestamps: true });
+const AviatorSettings = mongoose.model('AviatorSettings', AviatorSettingsSchema);
+
+const AviatorRoundSchema = new mongoose.Schema({
+    roundId: { type: String, required: true, unique: true, index: true },
+    roundNumber: { type: Number, required: true, index: true },
+    crashPoint: { type: Number, required: true },
+    serverSeed: { type: String, default: '' },
+    hash: { type: String, default: '' },
+    status: { type: String, enum: ['waiting', 'flying', 'crashed'], default: 'waiting' },
+    startTime: { type: Date, default: Date.now },
+    flyStartTime: { type: Date, default: null },
+    endTime: { type: Date, default: null },
+    totalBets: { type: Number, default: 0 },
+    totalWagered: { type: Number, default: 0 },
+    totalPayout: { type: Number, default: 0 }
+}, { timestamps: true });
+const AviatorRound = mongoose.model('AviatorRound', AviatorRoundSchema);
+
+const AviatorBetSchema = new mongoose.Schema({
+    userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true, index: true },
+    username: { type: String, default: 'Player' },
+    roundId: { type: String, required: true, index: true },
+    roundNumber: { type: Number, default: 0 },
+    panelId: { type: Number, default: 1 },
+    amount: { type: Number, required: true },
+    autoCashOut: { type: Number, default: 0 },
+    status: { type: String, enum: ['active', 'won', 'lost', 'cancelled'], default: 'active' },
+    cashOutMultiplier: { type: Number, default: 0 },
+    winAmount: { type: Number, default: 0 },
+    currency: { type: String, default: 'ZMW' },
+    settledAt: { type: Date, default: null }
+}, { timestamps: true });
+AviatorBetSchema.index({ userId: 1, createdAt: -1 });
+const AviatorBet = mongoose.model('AviatorBet', AviatorBetSchema);
+
+const aviator = {
+    status: 'waiting',
+    roundId: null,
+    roundNumber: 0,
+    crashPoint: null,
+    prediction: null,
+    multiplier: 1,
+    phaseStart: Date.now(),
+    waitSeconds: 5,
+    cooldownSeconds: 3,
+    settings: { minBet: 10, maxBet: 10000, waitSeconds: 5, cooldownSeconds: 3, maxMultiplier: 500 },
+    liveBets: [],
+    history: [],
+    phaseTimer: null,
+    tickTimer: null,
+    starting: false,
+    started: false
+};
+
+function aviatorHash(seed, nonce) {
+    return crypto.createHmac('sha256', seed).update('zambet-aviator-' + nonce).digest('hex');
+}
+
+function aviatorCrashFromHash(hash, maxMultiplier = 500) {
+    const slice = parseInt(hash.substring(0, 13), 16);
+    const e = Math.pow(2, 52);
+    const r = (slice % e) / e;
+    let crash = Math.floor((0.99 / (1 - r)) * 100) / 100;
+    if (!isFinite(crash) || crash < 1) crash = 1;
+    return Math.min(crash, Math.max(2, Number(maxMultiplier) || 500));
+}
+
+async function getAviatorSettings() {
+    let doc = await AviatorSettings.findOne({ key: 'global' });
+    if (!doc) doc = await AviatorSettings.create({ key: 'global' });
+    aviator.settings = {
+        minBet: Math.max(1, Number(doc.minBet) || 10),
+        maxBet: Math.max(1, Number(doc.maxBet) || 10000),
+        waitSeconds: Math.max(3, Number(doc.waitSeconds) || 5),
+        cooldownSeconds: Math.max(1, Number(doc.cooldownSeconds) || 3),
+        maxMultiplier: Math.max(2, Number(doc.maxMultiplier) || 500)
+    };
+    aviator.waitSeconds = aviator.settings.waitSeconds;
+    aviator.cooldownSeconds = aviator.settings.cooldownSeconds;
+    return doc;
+}
+
+function aviatorElapsedMs() {
+    return Math.max(0, Date.now() - aviator.phaseStart);
+}
+
+async function startAviatorRound() {
+    if (aviator.starting) return;
+    aviator.starting = true;
+    try {
+        let settingsDoc;
+        try { settingsDoc = await getAviatorSettings(); }
+        catch (e) { settingsDoc = { nextCrashPoint: null, maxMultiplier: aviator.settings.maxMultiplier, save: async () => {} }; }
+
+        aviator.roundNumber += 1;
+        const serverSeed = crypto.randomBytes(32).toString('hex');
+        const hash = aviatorHash(serverSeed, aviator.roundNumber);
+
+        let crashPoint;
+        if (settingsDoc.nextCrashPoint && Number(settingsDoc.nextCrashPoint) >= 1) {
+            crashPoint = round2(Math.max(1.01, settingsDoc.nextCrashPoint));
+            settingsDoc.nextCrashPoint = null;
+            try { await settingsDoc.save(); } catch (e) {}
+        } else {
+            crashPoint = aviatorCrashFromHash(hash, aviator.settings.maxMultiplier);
+        }
+
+        const roundId = `AV-${Date.now()}-${aviator.roundNumber}`;
+        await AviatorRound.create({
+            roundId, roundNumber: aviator.roundNumber, crashPoint, serverSeed, hash,
+            status: 'waiting', startTime: new Date()
+        });
+
+        aviator.status = 'waiting';
+        aviator.roundId = roundId;
+        aviator.crashPoint = crashPoint;
+        aviator.prediction = crashPoint;
+        aviator.multiplier = 1;
+        aviator.phaseStart = Date.now();
+        aviator.liveBets = [];
+
+        clearTimeout(aviator.phaseTimer);
+        aviator.phaseTimer = setTimeout(() => startAviatorFlight(roundId), aviator.waitSeconds * 1000);
+    } catch (err) {
+        console.error('Aviator round start error:', err.message);
+        clearTimeout(aviator.phaseTimer);
+        aviator.phaseTimer = setTimeout(startAviatorRound, 3000);
+    } finally {
+        aviator.starting = false;
+    }
+}
+
+function startAviatorFlight(roundId) {
+    if (aviator.status !== 'waiting' || aviator.roundId !== roundId) return;
+    aviator.status = 'flying';
+    aviator.phaseStart = Date.now();
+    aviator.multiplier = 1;
+    AviatorRound.updateOne({ roundId }, { status: 'flying', flyStartTime: new Date() }).catch(() => {});
+}
+
+async function settleAviatorCashout(bet, multiplier) {
+    if (!bet || bet.status !== 'active') return null;
+    const safeMultiplier = Math.max(1, Math.min(Number(multiplier) || aviator.multiplier, aviator.crashPoint || 1000));
+    const winAmount = round2(bet.amount * safeMultiplier);
+
+    bet.status = 'won';
+    bet.cashOutMultiplier = round2(safeMultiplier);
+    bet.winAmount = winAmount;
+
+    try {
+        const user = await User.findById(bet.userId);
+        if (user) {
+            user.balance = round2((Number(user.balance) || 0) + winAmount);
+            await user.save();
+        }
+        await AviatorBet.updateOne({ _id: bet.dbId }, {
+            status: 'won', cashOutMultiplier: bet.cashOutMultiplier,
+            winAmount, settledAt: new Date()
+        });
+        await Transaction.create({
+            userId: bet.userId, type: 'Aviator Win', amount: winAmount,
+            currency: bet.currency || 'ZMW', status: 'Completed',
+            method: 'Aviator', refId: bet.roundId
+        });
+        await new Notification({
+            userId: bet.userId,
+            title: 'Aviator Win! ✈️',
+            message: `You cashed out at ${bet.cashOutMultiplier}x and won ${winAmount} ${bet.currency || 'ZMW'}.`
+        }).save();
+        await AviatorRound.updateOne({ roundId: bet.roundId }, { $inc: { totalPayout: winAmount } });
+    } catch (err) {
+        console.error('Aviator cashout settle error:', err.message);
+    }
+    return bet;
+}
+
+async function crashAviatorRound() {
+    if (aviator.status !== 'flying') return;
+    aviator.status = 'crashed';
+    aviator.multiplier = aviator.crashPoint;
+    aviator.phaseStart = Date.now();
+    aviator.prediction = aviator.crashPoint;
+
+    const roundId = aviator.roundId;
+    const bets = aviator.liveBets;
+    const totalWagered = round2(bets.reduce((sum, b) => sum + (Number(b.amount) || 0), 0));
+    const totalPayout = round2(bets.reduce((sum, b) => sum + (Number(b.winAmount) || 0), 0));
+
+    for (const bet of bets) {
+        if (bet.status === 'active') {
+            bet.status = 'lost';
+            bet.winAmount = 0;
+            AviatorBet.updateOne({ _id: bet.dbId }, { status: 'lost', winAmount: 0, settledAt: new Date() }).catch(() => {});
+        }
+    }
+
+    AviatorRound.updateOne({ roundId }, {
+        status: 'crashed', endTime: new Date(), totalBets: bets.length,
+        totalWagered, totalPayout
+    }).catch(() => {});
+
+    aviator.history.unshift({
+        roundId, roundNumber: aviator.roundNumber,
+        crashPoint: aviator.crashPoint, createdAt: new Date()
+    });
+    aviator.history = aviator.history.slice(0, 50);
+
+    clearTimeout(aviator.phaseTimer);
+    aviator.phaseTimer = setTimeout(startAviatorRound, aviator.cooldownSeconds * 1000);
+}
+
+function aviatorTick() {
+    if (aviator.status !== 'flying') {
+        if (aviator.status === 'waiting') aviator.multiplier = 1;
+        return;
+    }
+    const elapsed = (Date.now() - aviator.phaseStart) / 1000;
+    aviator.multiplier = Math.exp(0.10 * elapsed);
+
+    for (const bet of aviator.liveBets) {
+        if (bet.status !== 'active' || !bet.autoCashOut || bet.autoCashOut < 1.01) continue;
+        if (aviator.multiplier >= bet.autoCashOut) settleAviatorCashout(bet, bet.autoCashOut);
+    }
+
+    if (aviator.multiplier >= aviator.crashPoint) {
+        aviator.multiplier = aviator.crashPoint;
+        crashAviatorRound();
+    }
+}
+
+async function startAviatorEngine() {
+    if (aviator.started) return;
+    aviator.started = true;
+    try {
+        // Close any round left mid-flight by a previous server process
+        await AviatorRound.updateMany(
+            { status: { $in: ['waiting', 'flying'] } },
+            { status: 'crashed', endTime: new Date() }
+        );
+
+        // Refund bets that were active when the server stopped
+        const orphanedBets = await AviatorBet.find({ status: 'active' });
+        for (const bet of orphanedBets) {
+            try {
+                const user = await User.findById(bet.userId);
+                if (user) {
+                    user.balance = round2((Number(user.balance) || 0) + Number(bet.amount || 0));
+                    await user.save();
+                }
+                await AviatorBet.updateOne({ _id: bet._id }, { status: 'cancelled', settledAt: new Date() });
+                await Transaction.create({
+                    userId: bet.userId, type: 'Aviator Refund', amount: bet.amount,
+                    currency: bet.currency || 'ZMW', status: 'Completed',
+                    method: 'Aviator', refId: bet.roundId
+                });
+            } catch (e) { /* keep the engine running */ }
+        }
+
+        const last = await AviatorRound.findOne().sort({ roundNumber: -1 });
+        if (last) aviator.roundNumber = Number(last.roundNumber) || 0;
+        const recent = await AviatorRound.find({ status: 'crashed' }).sort({ endTime: -1 }).limit(30);
+        aviator.history = recent.map(r => ({
+            roundId: r.roundId, roundNumber: r.roundNumber,
+            crashPoint: r.crashPoint, createdAt: r.endTime || r.createdAt
+        }));
+        await getAviatorSettings();
+    } catch (err) {
+        console.error('Aviator engine init warning:', err.message);
+    }
+    clearInterval(aviator.tickTimer);
+    aviator.tickTimer = setInterval(aviatorTick, 50);
+    startAviatorRound();
+    console.log('✈️  Aviator engine started');
+}
+
+function publicAviatorBet(bet) {
+    const name = (bet.username || 'Player').toString();
+    return {
+        username: name.length > 3 ? name.slice(0, 3) + '***' : name + '***',
+        amount: round2(bet.amount),
+        panelId: bet.panelId,
+        status: bet.status,
+        cashOutMultiplier: round2(bet.cashOutMultiplier || 0),
+        winAmount: round2(bet.winAmount || 0)
+    };
+}
+
+// ── Public Aviator API ──
+app.get('/api/aviator/state', async (req, res) => {
+    const userId = String(req.query.userId || '');
+    const elapsed = aviatorElapsedMs();
+    let balance = null;
+    if (userId && mongoose.Types.ObjectId.isValid(userId)) {
+        try {
+            const u = await User.findById(userId).select('balance');
+            if (u) balance = round2(u.balance);
+        } catch (e) { /* ignore */ }
+    }
+    res.json({
+        success: true,
+        state: {
+            status: aviator.status,
+            roundId: aviator.roundId,
+            roundNumber: aviator.roundNumber,
+            multiplier: aviator.status === 'flying' ? aviator.multiplier : (aviator.status === 'crashed' ? aviator.crashPoint : 1),
+            crashPoint: aviator.crashPoint,
+            prediction: aviator.status === 'waiting' ? aviator.prediction : null,
+            currentCrashPoint: aviator.status === 'flying' || aviator.status === 'crashed' ? aviator.crashPoint : null,
+            elapsedMs: elapsed,
+            waitElapsedMs: aviator.status === 'waiting' ? elapsed : 0,
+            crashElapsedMs: aviator.status === 'crashed' ? elapsed : 0,
+            waitSeconds: aviator.waitSeconds,
+            cooldownSeconds: aviator.cooldownSeconds,
+            history: aviator.history.slice(0, 30),
+            liveBets: aviator.liveBets.map(publicAviatorBet),
+            myActive: aviator.liveBets.filter(b => userId && String(b.userId) === userId).map(b => ({
+                id: String(b.dbId), panelId: b.panelId, amount: round2(b.amount),
+                status: b.status, cashOutMultiplier: round2(b.cashOutMultiplier || 0),
+                winAmount: round2(b.winAmount || 0), autoCashOut: b.autoCashOut || 0
+            })),
+            balance,
+            serverTime: Date.now()
+        },
+        settings: {
+            minBet: aviator.settings.minBet,
+            maxBet: aviator.settings.maxBet
+        }
+    });
+});
+
+app.get('/api/aviator/my-bets/:userId', async (req, res) => {
+    try {
+        if (!mongoose.Types.ObjectId.isValid(req.params.userId)) return res.status(400).json({ success: false, error: 'Invalid user.' });
+        const bets = await AviatorBet.find({ userId: req.params.userId }).sort({ createdAt: -1 }).limit(25);
+        res.json({ success: true, bets });
+    } catch (err) { res.status(500).json({ success: false, error: 'Failed to load aviator bets.' }); }
+});
+
+app.get('/api/aviator/history', async (req, res) => {
+    try {
+        const limit = Math.min(parseInt(req.query.limit) || 50, 100);
+        const rounds = await AviatorRound.find({ status: 'crashed' }).sort({ endTime: -1 }).limit(limit);
+        res.json({ success: true, history: rounds.map(r => ({ roundId: r.roundId, roundNumber: r.roundNumber, crashPoint: r.crashPoint, createdAt: r.endTime || r.createdAt })) });
+    } catch (err) { res.status(500).json({ success: false, error: 'Failed to load aviator history.' }); }
+});
+
+// Compat aliases for the aviator client / predictor
+app.get('/api/prediction', async (req, res) => {
+    const elapsed = aviatorElapsedMs();
+    const userId = String(req.query.userId || '');
+    let balance = null;
+    if (userId && mongoose.Types.ObjectId.isValid(userId)) {
+        try {
+            const u = await User.findById(userId).select('balance');
+            if (u) balance = round2(u.balance);
+        } catch (e) { /* ignore */ }
+    }
+    res.json({
+        gameState: aviator.status,
+        prediction: aviator.prediction,
+        currentCrashPoint: aviator.status === 'flying' || aviator.status === 'crashed' ? aviator.crashPoint : null,
+        elapsedMs: aviator.status === 'flying' ? elapsed : 0,
+        waitElapsedMs: aviator.status === 'waiting' ? elapsed : 0,
+        waitSeconds: aviator.waitSeconds,
+        crashElapsedMs: aviator.status === 'crashed' ? elapsed : 0,
+        roundNumber: aviator.roundNumber,
+        multiplier: aviator.status === 'flying' ? aviator.multiplier : null,
+        balance,
+        settings: { minBet: aviator.settings.minBet, maxBet: aviator.settings.maxBet }
+    });
+});
+app.post('/api/next', (req, res) => res.json({ success: true, crashPoint: aviator.prediction || 2 }));
+
+app.post('/api/aviator/bet', async (req, res) => {
+    try {
+        const { userId, panelId = 1, autoCashOut = 0 } = req.body || {};
+        const amount = round2(req.body && req.body.amount);
+        if (!userId || !mongoose.Types.ObjectId.isValid(userId)) return res.status(400).json({ success: false, error: 'Please log in to place a bet.' });
+        if (aviator.status !== 'waiting') return res.status(400).json({ success: false, error: 'Betting is closed for this round.' });
+        if (!aviator.roundId) return res.status(400).json({ success: false, error: 'Waiting for the next round to start.' });
+        if (!amount || amount < aviator.settings.minBet) return res.status(400).json({ success: false, error: `Minimum bet is ${aviator.settings.minBet}.` });
+        if (amount > aviator.settings.maxBet) return res.status(400).json({ success: false, error: `Maximum bet is ${aviator.settings.maxBet}.` });
+
+        const panel = parseInt(panelId) === 2 ? 2 : 1;
+        const duplicate = aviator.liveBets.find(b => String(b.userId) === String(userId) && b.panelId === panel && b.status === 'active');
+        if (duplicate) return res.status(400).json({ success: false, error: 'You already have a bet on this panel.' });
+
+        const user = await User.findById(userId);
+        if (!user) return res.status(404).json({ success: false, error: 'User not found.' });
+        if (Number(user.balance) < amount) return res.status(400).json({ success: false, error: 'Insufficient balance.' });
+
+        user.balance = round2(Number(user.balance) - amount);
+        await user.save();
+
+        const betDoc = await AviatorBet.create({
+            userId: user._id, username: user.username, roundId: aviator.roundId,
+            roundNumber: aviator.roundNumber, panelId: panel, amount,
+            autoCashOut: Math.max(0, parseFloat(autoCashOut) || 0),
+            status: 'active', currency: user.currency || 'ZMW'
+        });
+
+        await Transaction.create({
+            userId: user._id, type: 'Aviator Bet', amount: -amount,
+            currency: user.currency || 'ZMW', status: 'Completed',
+            method: 'Aviator', refId: aviator.roundId
+        });
+
+        aviator.liveBets.push({
+            dbId: betDoc._id, userId: String(user._id), username: user.username,
+            panelId: panel, amount, autoCashOut: betDoc.autoCashOut,
+            status: 'active', cashOutMultiplier: 0, winAmount: 0,
+            roundId: aviator.roundId, currency: user.currency || 'ZMW'
+        });
+        AviatorRound.updateOne({ roundId: aviator.roundId }, { $inc: { totalBets: 1, totalWagered: amount } }).catch(() => {});
+
+        res.json({ success: true, balance: user.balance, bet: { panelId: panel, amount, roundId: aviator.roundId } });
+    } catch (err) {
+        console.error('Aviator bet error:', err.message);
+        res.status(500).json({ success: false, error: 'Could not place bet.' });
+    }
+});
+
+app.post('/api/aviator/cancel', async (req, res) => {
+    try {
+        const { userId, panelId = 1 } = req.body || {};
+        if (aviator.status !== 'waiting') return res.status(400).json({ success: false, error: 'Too late to cancel.' });
+        const panel = parseInt(panelId) === 2 ? 2 : 1;
+        const bet = aviator.liveBets.find(b => String(b.userId) === String(userId) && b.panelId === panel && b.status === 'active');
+        if (!bet) return res.status(400).json({ success: false, error: 'No active bet to cancel.' });
+
+        bet.status = 'cancelled';
+        const user = await User.findById(userId);
+        if (user) {
+            user.balance = round2(Number(user.balance) + bet.amount);
+            await user.save();
+        }
+        await AviatorBet.updateOne({ _id: bet.dbId }, { status: 'cancelled', settledAt: new Date() });
+        await Transaction.create({
+            userId, type: 'Aviator Refund', amount: bet.amount,
+            currency: bet.currency || 'ZMW', status: 'Completed',
+            method: 'Aviator', refId: bet.roundId
+        });
+        res.json({ success: true, balance: user ? user.balance : undefined });
+    } catch (err) { res.status(500).json({ success: false, error: 'Could not cancel bet.' }); }
+});
+
+app.post('/api/aviator/cashout', async (req, res) => {
+    try {
+        const { userId, panelId = 1 } = req.body || {};
+        if (aviator.status !== 'flying') return res.status(400).json({ success: false, error: 'Round is not in flight.' });
+        const panel = parseInt(panelId) === 2 ? 2 : 1;
+        const bet = aviator.liveBets.find(b => String(b.userId) === String(userId) && b.panelId === panel && b.status === 'active');
+        if (!bet) return res.status(400).json({ success: false, error: 'No active bet to cash out.' });
+
+        await settleAviatorCashout(bet, aviator.multiplier);
+        const user = await User.findById(userId);
+        res.json({ success: true, multiplier: bet.cashOutMultiplier, winAmount: bet.winAmount, balance: user ? user.balance : undefined });
+    } catch (err) { res.status(500).json({ success: false, error: 'Could not cash out.' }); }
+});
+
+// ── Admin Aviator API ──
+app.get('/api/admin/aviator/status', verifyAdminToken, async (req, res) => {
+    try {
+        const settings = await AviatorSettings.findOne({ key: 'global' });
+        const startOfDay = new Date(); startOfDay.setHours(0, 0, 0, 0);
+        const stats = await AviatorBet.aggregate([
+            { $match: { createdAt: { $gte: startOfDay } } },
+            { $group: { _id: null, bets: { $sum: 1 }, wagered: { $sum: '$amount' }, payout: { $sum: { $ifNull: ['$winAmount', 0] } } } }
+        ]);
+        res.json({
+            success: true,
+            state: {
+                status: aviator.status, roundId: aviator.roundId, roundNumber: aviator.roundNumber,
+                multiplier: aviator.status === 'flying' ? aviator.multiplier : (aviator.status === 'crashed' ? aviator.crashPoint : 1),
+                crashPoint: aviator.crashPoint, prediction: aviator.prediction,
+                elapsedMs: aviatorElapsedMs(), history: aviator.history.slice(0, 20),
+                liveBets: aviator.liveBets.map(publicAviatorBet)
+            },
+            settings: settings || {},
+            today: stats[0] || { bets: 0, wagered: 0, payout: 0 }
+        });
+    } catch (err) { res.status(500).json({ success: false, error: 'Failed to load aviator status.' }); }
+});
+
+app.put('/api/admin/aviator/settings', verifyAdminToken, async (req, res) => {
+    try {
+        const doc = await getAviatorSettings();
+        const { minBet, maxBet, waitSeconds, cooldownSeconds, nextCrashPoint, maxMultiplier } = req.body || {};
+        if (minBet !== undefined && Number(minBet) > 0) doc.minBet = Number(minBet);
+        if (maxBet !== undefined && Number(maxBet) > 0) doc.maxBet = Number(maxBet);
+        if (waitSeconds !== undefined && Number(waitSeconds) >= 3) doc.waitSeconds = Number(waitSeconds);
+        if (cooldownSeconds !== undefined && Number(cooldownSeconds) >= 1) doc.cooldownSeconds = Number(cooldownSeconds);
+        if (maxMultiplier !== undefined && Number(maxMultiplier) >= 2) doc.maxMultiplier = Number(maxMultiplier);
+        if (nextCrashPoint !== undefined) {
+            const cp = parseFloat(nextCrashPoint);
+            doc.nextCrashPoint = (isNaN(cp) || cp <= 0) ? null : round2(Math.max(1.01, cp));
+        }
+        await doc.save();
+        await getAviatorSettings();
+        res.json({ success: true, message: 'Aviator settings saved.', settings: doc });
+    } catch (err) { res.status(500).json({ success: false, error: 'Failed to save aviator settings.' }); }
+});
+
+app.post('/api/admin/aviator/force-crash', verifyAdminToken, async (req, res) => {
+    try {
+        if (aviator.status !== 'flying') return res.status(400).json({ success: false, error: 'Round is not currently flying.' });
+        crashAviatorRound();
+        res.json({ success: true, message: `Round crashed at ${aviator.crashPoint}x.` });
+    } catch (err) { res.status(500).json({ success: false, error: 'Failed to force crash.' }); }
+});
+
+app.get('/api/admin/aviator/rounds', verifyAdminToken, async (req, res) => {
+    try {
+        const limit = Math.min(parseInt(req.query.limit) || 50, 200);
+        const rounds = await AviatorRound.find().sort({ roundNumber: -1 }).limit(limit);
+        res.json({ success: true, rounds });
+    } catch (err) { res.status(500).json({ success: false, error: 'Failed to load aviator rounds.' }); }
+});
+
+app.get('/api/admin/aviator/bets', verifyAdminToken, async (req, res) => {
+    try {
+        const limit = Math.min(parseInt(req.query.limit) || 100, 300);
+        const bets = await AviatorBet.find().populate('userId', 'username phone').sort({ createdAt: -1 }).limit(limit);
+        res.json({ success: true, bets });
+    } catch (err) { res.status(500).json({ success: false, error: 'Failed to load aviator bets.' }); }
 });
 
 // ==========================================
